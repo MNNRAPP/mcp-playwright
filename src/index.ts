@@ -70,11 +70,12 @@ async function runServer() {
   
   // Otherwise, run in stdio mode (default)
   // Initialize logger for stdio mode (file only - no console output to avoid breaking stdio protocol)
+  const logFilePath = Logger.privateLogPath('playwright-mcp-server.log');
   const logger = Logger.getInstance({
     level: 'info',
     format: 'json',
-    outputs: ['file'], // File only - console would write to stdout and break stdio protocol
-    filePath: `${process.env.HOME || '/tmp'}/playwright-mcp-server.log`, // Use home directory
+    outputs: logFilePath ? ['file'] : [], // File only - console would write to stdout and break stdio protocol
+    filePath: logFilePath,
     maxFileSize: 10485760,
     maxFiles: 5
   });
