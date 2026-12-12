@@ -50,7 +50,7 @@ export function setupRequestHandlers(server: Server, tools: Tool[], monitoringSy
           mimeType: "text/plain",
           name: "Browser console logs",
         },
-        ...Array.from(getScreenshots().keys()).map(name => ({
+        ...Array.from(getScreenshots(server).keys()).map(name => ({
           uri: `screenshot://${name}`,
           mimeType: "image/png",
           name: `Screenshot: ${name}`,
@@ -66,7 +66,7 @@ export function setupRequestHandlers(server: Server, tools: Tool[], monitoringSy
       const uri = request.params.uri.toString();
 
       if (uri === "console://logs") {
-        const logs = getConsoleLogs().join("\n");
+        const logs = getConsoleLogs(server).join("\n");
         return {
           contents: [{
             uri,
@@ -78,7 +78,7 @@ export function setupRequestHandlers(server: Server, tools: Tool[], monitoringSy
 
       if (uri.startsWith("screenshot://")) {
         const name = uri.split("://")[1];
-        const screenshot = getScreenshots().get(name);
+        const screenshot = getScreenshots(server).get(name);
         if (screenshot) {
           return {
             contents: [{
