@@ -1,17 +1,43 @@
 #!/usr/bin/env node
 
 import express from 'express';
-import { randomUUID } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createToolDefinitions } from "./tools.js";
 import { setupRequestHandlers } from "./requestHandler.js";
+import { disposeSession } from "./toolHandler.js";
 import { Logger, RequestLoggingMiddleware } from "./logging/index.js";
 import { MonitoringSystem } from "./monitoring/index.js";
 
 interface TransportMap {
   [sessionId: string]: SSEServerTransport;
+}
+
+export const AUTH_TOKEN_ENV = 'PLAYWRIGHT_MCP_AUTH_TOKEN';
+
+function digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+/**
+ * Builds a check for "Authorization: Bearer <token>". With no token
+ * configured every request is refused, so the automation endpoints are never
+ * reachable without a credential.
+ */
+function createBearerCheck(token: string | undefined): (req: express.Request) => boolean {
+  if (!token) {
+    return () => false;
+  }
+  const expected = digest(`Bearer ${token}`);
+  return (req) => {
+    const header = req.headers['authorization'];
+    if (typeof header !== 'string') {
+      return false;
+    }
+    return timingSafeEqual(digest(header), expected);
+  };
 }
 
 export async function startHttpServer(port: number) {
@@ -47,8 +73,31 @@ export async function startHttpServer(port: number) {
     }
   };
 
+  const authToken = process.env[AUTH_TOKEN_ENV];
+  const isAuthorized = createBearerCheck(authToken);
+
   // Create Express application
   const app = express();
+
+  // Authenticate before the body is parsed, a session is created or looked up,
+  // or a tool is dispatched. The session id is not a credential.
+  app.use(['/mcp', '/sse', '/messages'], (req, res, next) => {
+    if (isAuthorized(req)) {
+      next();
+      return;
+    }
+    logger.warn('Rejected unauthenticated request', { method: req.method, path: req.path });
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    res.status(401).json({
+      jsonrpc: '2.0',
+      error: {
+        code: -32001,
+        message: `Unauthorized: send "Authorization: Bearer <token>" matching ${AUTH_TOKEN_ENV}`,
+      },
+      id: null,
+    });
+  });
+
   app.use(express.json());
   
   // Log all incoming requests for debugging
@@ -111,6 +160,8 @@ export async function startHttpServer(port: number) {
         activeTransports: Object.keys(transports).length 
       });
 
+      const server = createMcpServer();
+
       res.on('close', () => {
         logger.info('SSE connection closed', { sessionId, endpoint });
         delete transports[sessionId];
@@ -118,9 +169,11 @@ export async function startHttpServer(port: number) {
           sessionId, 
           activeTransports: Object.keys(transports).length 
         });
+        disposeSession(server).catch((error) => {
+          logger.error('Error closing session browser', error instanceof Error ? error : new Error(String(error)), { sessionId });
+        });
       });
 
-      const server = createMcpServer();
       await server.connect(transport);
       
       logger.info('SSE transport connected', { sessionId, endpoint });
@@ -239,6 +292,9 @@ Version: ${serverInfo.version}
 
 SECURITY: Server is bound to localhost only.
           Not accessible from external networks.
+          ${authToken
+            ? `Clients must send "Authorization: Bearer <token>" matching ${AUTH_TOKEN_ENV}.`
+            : `${AUTH_TOKEN_ENV} is not set: every /mcp, /sse and /messages request will be rejected.`}
 
 ENDPOINTS:
 - SSE Stream:     GET  http://localhost:${port}/sse
@@ -252,7 +308,8 @@ CLIENT CONFIGURATION:
   "mcpServers": {
     "playwright": {
       "url": "http://localhost:${port}/mcp",
-      "type": "http"
+      "type": "http",
+      "headers": { "Authorization": "Bearer <${AUTH_TOKEN_ENV}>" }
     }
   }
 }

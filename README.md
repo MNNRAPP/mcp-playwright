@@ -171,12 +171,17 @@ When running headed browser on systems without display or from worker processes 
 #### Starting the HTTP Server
 
 ```bash
+# Choose a secret only your MCP clients know
+export PLAYWRIGHT_MCP_AUTH_TOKEN="<your-secret>"
+
 # Using npx
 npx @executeautomation/playwright-mcp-server --port 8931
 
 # Or after global installation
 playwright-mcp-server --port 8931
 ```
+
+Every request to `/mcp`, `/sse` and `/messages` must send `Authorization: Bearer <PLAYWRIGHT_MCP_AUTH_TOKEN>`. Requests without it get HTTP 401, and if the variable is not set the server rejects all of them. Each client session gets its own browser, which is closed when the session ends.
 
 The server will start and display available endpoints:
 
@@ -205,7 +210,8 @@ ENDPOINTS:
   "github.copilot.chat.mcp.servers": {
     "playwright": {
       "url": "http://localhost:8931/mcp",
-      "type": "http"
+      "type": "http",
+      "headers": { "Authorization": "Bearer <your-secret>" }
     }
   }
 }
@@ -217,7 +223,8 @@ ENDPOINTS:
   "mcpServers": {
     "playwright": {
       "url": "http://localhost:8931/mcp",
-      "type": "http"
+      "type": "http",
+      "headers": { "Authorization": "Bearer <your-secret>" }
     }
   }
 }

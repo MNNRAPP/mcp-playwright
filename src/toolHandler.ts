@@ -5,6 +5,7 @@ import { BROWSER_TOOLS, API_TOOLS } from './tools.js';
 import type { ToolContext } from './tools/common/types.js';
 import { ActionRecorder } from './tools/codegen/recorder.js';
 import { spawn } from 'child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { 
   startCodegenSession,
   endCodegenSession,
@@ -47,62 +48,115 @@ import { DragTool, PressKeyTool } from './tools/browser/interaction.js';
 import { SaveAsPdfTool } from './tools/browser/output.js';
 import { ClickAndSwitchTabTool } from './tools/browser/interaction.js';
 
-// Global state
-let browser: Browser | undefined;
-let page: Page | undefined;
-let currentBrowserType: 'chromium' | 'firefox' | 'webkit' = 'chromium';
+type BrowserType = 'chromium' | 'firefox' | 'webkit';
+
+function createTools(server: any) {
+  return {
+    screenshotTool: new ScreenshotTool(server),
+    navigationTool: new NavigationTool(server),
+    closeBrowserTool: new CloseBrowserTool(server),
+    consoleLogsTool: new ConsoleLogsTool(server),
+    clickTool: new ClickTool(server),
+    iframeClickTool: new IframeClickTool(server),
+    iframeFillTool: new IframeFillTool(server),
+    fillTool: new FillTool(server),
+    selectTool: new SelectTool(server),
+    hoverTool: new HoverTool(server),
+    uploadFileTool: new UploadFileTool(server),
+    evaluateTool: new EvaluateTool(server),
+    expectResponseTool: new ExpectResponseTool(server),
+    assertResponseTool: new AssertResponseTool(server),
+    customUserAgentTool: new CustomUserAgentTool(server),
+    visibleTextTool: new VisibleTextTool(server),
+    visibleHtmlTool: new VisibleHtmlTool(server),
+    resizeTool: new ResizeTool(server),
+    getRequestTool: new GetRequestTool(server),
+    postRequestTool: new PostRequestTool(server),
+    putRequestTool: new PutRequestTool(server),
+    patchRequestTool: new PatchRequestTool(server),
+    deleteRequestTool: new DeleteRequestTool(server),
+    goBackTool: new GoBackTool(server),
+    goForwardTool: new GoForwardTool(server),
+    dragTool: new DragTool(server),
+    pressKeyTool: new PressKeyTool(server),
+    saveAsPdfTool: new SaveAsPdfTool(server),
+    clickAndSwitchTabTool: new ClickAndSwitchTabTool(server),
+  };
+}
+
+/**
+ * Browser, page and tool state owned by one MCP server instance.
+ * In HTTP mode every client session has its own server, so no session can
+ * reach another session's browser, page, console logs or screenshots.
+ */
+interface SessionState {
+  browser?: Browser;
+  page?: Page;
+  currentBrowserType: BrowserType;
+  tools?: ReturnType<typeof createTools>;
+}
+
+const sessionStates = new WeakMap<object, SessionState>();
+const sessionScope = new AsyncLocalStorage<SessionState>();
+let defaultState: SessionState | undefined;
+
+function newSessionState(): SessionState {
+  return { currentBrowserType: 'chromium' };
+}
+
+function stateForServer(server: any): SessionState {
+  if (server === null || (typeof server !== 'object' && typeof server !== 'function')) {
+    return defaultState ??= newSessionState();
+  }
+  let state = sessionStates.get(server);
+  if (!state) {
+    state = defaultState ? newSessionState() : (defaultState = newSessionState());
+    sessionStates.set(server, state);
+  }
+  return state;
+}
+
+function currentState(): SessionState {
+  return sessionScope.getStore() ?? (defaultState ??= newSessionState());
+}
+
+function resetState(state: SessionState) {
+  state.browser = undefined;
+  state.page = undefined;
+  state.currentBrowserType = 'chromium';
+}
 
 /**
  * Resets browser and page variables
  * Used when browser is closed
  */
 export function resetBrowserState() {
-  browser = undefined;
-  page = undefined;
-  currentBrowserType = 'chromium';
+  resetState(currentState());
 }
 /**
- * Sets the provided page to the global page variable
- * @param newPage The Page object to set as the global page
+ * Sets the provided page as the current session's page
+ * @param newPage The Page object to set as the session page
  */
 export function setGlobalPage(newPage: Page): void {
-  page = newPage;
-  page.bringToFront();// Bring the new tab to the front
+  const state = currentState();
+  state.page = newPage;
+  state.page.bringToFront();// Bring the new tab to the front
 }
-// Tool instances
-let screenshotTool: ScreenshotTool;
-let navigationTool: NavigationTool;
-let closeBrowserTool: CloseBrowserTool;
-let consoleLogsTool: ConsoleLogsTool;
-let clickTool: ClickTool;
-let iframeClickTool: IframeClickTool;
-let iframeFillTool: IframeFillTool;
-let fillTool: FillTool;
-let selectTool: SelectTool;
-let hoverTool: HoverTool;
-let uploadFileTool: UploadFileTool;
-let evaluateTool: EvaluateTool;
-let expectResponseTool: ExpectResponseTool;
-let assertResponseTool: AssertResponseTool;
-let customUserAgentTool: CustomUserAgentTool;
-let visibleTextTool: VisibleTextTool;
-let visibleHtmlTool: VisibleHtmlTool;
-let resizeTool: ResizeTool;
 
-let getRequestTool: GetRequestTool;
-let postRequestTool: PostRequestTool;
-let putRequestTool: PutRequestTool;
-let patchRequestTool: PatchRequestTool;
-let deleteRequestTool: DeleteRequestTool;
-
-// Add these variables at the top with other tool declarations
-let goBackTool: GoBackTool;
-let goForwardTool: GoForwardTool;
-let dragTool: DragTool;
-let pressKeyTool: PressKeyTool;
-let saveAsPdfTool: SaveAsPdfTool;
-let clickAndSwitchTabTool: ClickAndSwitchTabTool;
-
+/**
+ * Closes the browser owned by a server's session and forgets its state
+ */
+export async function disposeSession(server: any): Promise<void> {
+  const state = sessionStates.get(server);
+  if (!state) return;
+  sessionStates.delete(server);
+  const browser = state.browser;
+  resetState(state);
+  state.tools = undefined;
+  if (browser) {
+    await browser.close().catch(() => {});
+  }
+}
 
 interface BrowserSettings {
   viewport?: {
@@ -114,8 +168,9 @@ interface BrowserSettings {
   browserType?: 'chromium' | 'firefox' | 'webkit';
 }
 
-async function registerConsoleMessage(page) {
+async function registerConsoleMessage(page, state: SessionState = currentState()) {
   page.on("console", (msg) => {
+    const consoleLogsTool = state.tools?.consoleLogsTool;
     if (consoleLogsTool) {
       const type = msg.type();
       const text = msg.text();
@@ -123,19 +178,16 @@ async function registerConsoleMessage(page) {
       // "Unhandled Rejection In Promise" we injected
       if (text.startsWith("[Playwright]")) {
         const payload = text.replace("[Playwright]", "");
-        if (consoleLogsTool) {
-          consoleLogsTool.registerConsoleMessage("exception", payload);
-        }
+        consoleLogsTool.registerConsoleMessage("exception", payload);
       } else {
-        if (consoleLogsTool) {
-          consoleLogsTool.registerConsoleMessage(type, text);
-        }
+        consoleLogsTool.registerConsoleMessage(type, text);
       }
     }
   });
 
   // Uncaught exception
   page.on("pageerror", (error) => {
+    const consoleLogsTool = state.tools?.consoleLogsTool;
     if (consoleLogsTool) {
       const message = error.message;
       const stack = error.stack || "";
@@ -219,30 +271,31 @@ async function installBrowsers(browserType: string = 'chromium'): Promise<{ succ
  * Ensures a browser is launched and returns the page
  */
 export async function ensureBrowser(browserSettings?: BrowserSettings) {
+  const state = currentState();
   try {
     // Check if browser exists but is disconnected
-    if (browser && !browser.isConnected()) {
+    if (state.browser && !state.browser.isConnected()) {
       try {
-        await browser.close().catch(() => {});
+        await state.browser.close().catch(() => {});
       } catch (e) {
         // Ignore errors when closing disconnected browser
       }
       // Reset browser and page references
-      resetBrowserState();
+      resetState(state);
     }
 
     // Launch new browser if needed
-    if (!browser) {
+    if (!state.browser) {
       const { viewport, userAgent, headless = false, browserType = 'chromium' } = browserSettings ?? {};
       
       // If browser type is changing, force a new browser instance
-      if (browser && currentBrowserType !== browserType) {
+      if (state.browser && state.currentBrowserType !== browserType) {
         try {
-          await browser.close().catch(() => {});
+          await state.browser.close().catch(() => {});
         } catch (e) {
           // Ignore errors
         }
-        resetBrowserState();
+        resetState(state);
       }
 
       // Use the appropriate browser engine
@@ -263,12 +316,12 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
       const executablePath = process.env.CHROME_EXECUTABLE_PATH;
 
       try {
-        browser = await browserInstance.launch({
+        state.browser = await browserInstance.launch({
           headless,
           executablePath: executablePath
         });
         
-        currentBrowserType = browserType;
+        state.currentBrowserType = browserType;
       } catch (launchError: any) {
         // Check if error is due to missing browser executable
         if (launchError.message?.includes("Executable doesn't exist") || 
@@ -280,11 +333,11 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
           
           if (installResult.success) {
             // Try launching again after installation
-            browser = await browserInstance.launch({
+            state.browser = await browserInstance.launch({
               headless,
               executablePath: executablePath
             });
-            currentBrowserType = browserType;
+            state.currentBrowserType = browserType;
           } else {
             throw new Error(installResult.message);
           }
@@ -294,12 +347,15 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
       }
 
       // Add cleanup logic when browser is disconnected
-      browser.on('disconnected', () => {
-        browser = undefined;
-        page = undefined;
+      const launched = state.browser;
+      launched.on('disconnected', () => {
+        if (state.browser === launched) {
+          state.browser = undefined;
+          state.page = undefined;
+        }
       });
 
-      const context = await browser.newContext({
+      const context = await state.browser.newContext({
         ...userAgent && { userAgent },
         viewport: {
           width: viewport?.width ?? 1280,
@@ -308,34 +364,34 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
         deviceScaleFactor: 1,
       });
 
-      page = await context.newPage();
+      state.page = await context.newPage();
 
       // Register console message handler
-      await registerConsoleMessage(page);
+      await registerConsoleMessage(state.page, state);
     }
     
     // Verify page is still valid
-    if (!page || page.isClosed()) {
+    if (!state.page || state.page.isClosed()) {
       // Create a new page if the current one is invalid
-      const context = browser.contexts()[0] || await browser.newContext();
-      page = await context.newPage();
+      const context = state.browser.contexts()[0] || await state.browser.newContext();
+      state.page = await context.newPage();
 
       // Re-register console message handler
-      await registerConsoleMessage(page);
+      await registerConsoleMessage(state.page, state);
     }
 
-    return page!;
+    return state.page!;
   } catch (error) {
     // If something went wrong, clean up completely and retry once
     try {
-      if (browser) {
-        await browser.close().catch(() => {});
+      if (state.browser) {
+        await state.browser.close().catch(() => {});
       }
     } catch (e) {
       // Ignore errors during cleanup
     }
     
-    resetBrowserState();
+    resetState(state);
     
     // Check if error is due to missing browser, if so attempt install
     const errorMessage = (error as Error).message;
@@ -371,15 +427,18 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
         break;
     }
     
-    browser = await browserInstance.launch({ headless });
-    currentBrowserType = browserType;
+    state.browser = await browserInstance.launch({ headless });
+    state.currentBrowserType = browserType;
 
-    browser.on('disconnected', () => {
-      browser = undefined;
-      page = undefined;
+    const launched = state.browser;
+    launched.on('disconnected', () => {
+      if (state.browser === launched) {
+        state.browser = undefined;
+        state.page = undefined;
+      }
     });
 
-    const context = await browser.newContext({
+    const context = await state.browser.newContext({
       ...userAgent && { userAgent },
       viewport: {
         width: viewport?.width ?? 1280,
@@ -388,11 +447,11 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
       deviceScaleFactor: 1,
     });
 
-    page = await context.newPage();
+    state.page = await context.newPage();
     
-    await registerConsoleMessage(page);
+    await registerConsoleMessage(state.page, state);
     
-    return page!;
+    return state.page!;
   }
 }
 
@@ -406,43 +465,11 @@ async function ensureApiContext(url: string) {
 }
 
 /**
- * Initialize all tool instances
+ * Initialize the session's tool instances
  */
-function initializeTools(server: any) {
-  // Browser tools
-  if (!screenshotTool) screenshotTool = new ScreenshotTool(server);
-  if (!navigationTool) navigationTool = new NavigationTool(server);
-  if (!closeBrowserTool) closeBrowserTool = new CloseBrowserTool(server);
-  if (!consoleLogsTool) consoleLogsTool = new ConsoleLogsTool(server);
-  if (!clickTool) clickTool = new ClickTool(server);
-  if (!iframeClickTool) iframeClickTool = new IframeClickTool(server);
-  if (!iframeFillTool) iframeFillTool = new IframeFillTool(server);
-  if (!fillTool) fillTool = new FillTool(server);
-  if (!selectTool) selectTool = new SelectTool(server);
-  if (!hoverTool) hoverTool = new HoverTool(server);
-  if (!uploadFileTool) uploadFileTool = new UploadFileTool(server);
-  if (!evaluateTool) evaluateTool = new EvaluateTool(server);
-  if (!expectResponseTool) expectResponseTool = new ExpectResponseTool(server);
-  if (!assertResponseTool) assertResponseTool = new AssertResponseTool(server);
-  if (!customUserAgentTool) customUserAgentTool = new CustomUserAgentTool(server);
-  if (!visibleTextTool) visibleTextTool = new VisibleTextTool(server);
-  if (!visibleHtmlTool) visibleHtmlTool = new VisibleHtmlTool(server);
-  if (!resizeTool) resizeTool = new ResizeTool(server);
-  
-  // API tools
-  if (!getRequestTool) getRequestTool = new GetRequestTool(server);
-  if (!postRequestTool) postRequestTool = new PostRequestTool(server);
-  if (!putRequestTool) putRequestTool = new PutRequestTool(server);
-  if (!patchRequestTool) patchRequestTool = new PatchRequestTool(server);
-  if (!deleteRequestTool) deleteRequestTool = new DeleteRequestTool(server);
-
-  // Initialize new tools
-  if (!goBackTool) goBackTool = new GoBackTool(server);
-  if (!goForwardTool) goForwardTool = new GoForwardTool(server);
-  if (!dragTool) dragTool = new DragTool(server);
-  if (!pressKeyTool) pressKeyTool = new PressKeyTool(server);
-  if (!saveAsPdfTool) saveAsPdfTool = new SaveAsPdfTool(server);
-  if (!clickAndSwitchTabTool) clickAndSwitchTabTool = new ClickAndSwitchTabTool(server);
+function initializeTools(state: SessionState, server: any) {
+  if (!state.tools) state.tools = createTools(server);
+  return state.tools;
 }
 
 /**
@@ -453,8 +480,17 @@ export async function handleToolCall(
   args: any,
   server: any
 ): Promise<CallToolResult> {
-  // Initialize tools
-  initializeTools(server);
+  const state = stateForServer(server);
+  return sessionScope.run(state, () => handleSessionToolCall(state, name, args, server));
+}
+
+async function handleSessionToolCall(
+  state: SessionState,
+  name: string,
+  args: any,
+  server: any
+): Promise<CallToolResult> {
+  const tools = initializeTools(state, server);
 
   try {
     // Handle codegen tools
@@ -478,15 +514,15 @@ export async function handleToolCall(
 
     // Special case for browser close to ensure it always works
     if (name === "playwright_close") {
-      if (browser) {
+      if (state.browser) {
         try {
-          if (browser.isConnected()) {
-            await browser.close().catch(e => console.error("Error closing browser:", e));
+          if (state.browser.isConnected()) {
+            await state.browser.close().catch(e => console.error("Error closing browser:", e));
           }
         } catch (error) {
-          console.error("Error during browser close in handler:", error);
+          console.error("Error during state.browser close in handler:", error);
         } finally {
-          resetBrowserState();
+          resetState(state);
         }
         return {
           content: [{
@@ -499,20 +535,20 @@ export async function handleToolCall(
       return {
         content: [{
           type: "text",
-          text: "No browser instance to close",
+          text: "No state.browser instance to close",
         }],
         isError: false,
       };
     }
 
     // Check if we have a disconnected browser that needs cleanup
-    if (browser && !browser.isConnected() && BROWSER_TOOLS.includes(name)) {
+    if (state.browser && !state.browser.isConnected() && BROWSER_TOOLS.includes(name)) {
       try {
-        await browser.close().catch(() => {}); // Ignore errors
+        await state.browser.close().catch(() => {}); // Ignore errors
       } catch (e) {
         // Ignore any errors during cleanup
       }
-      resetBrowserState();
+      resetState(state);
     }
 
   // Prepare context based on tool requirements
@@ -534,7 +570,7 @@ export async function handleToolCall(
     
     try {
       context.page = await ensureBrowser(browserSettings);
-      context.browser = browser;
+      context.browser = state.browser;
     } catch (error) {
       return {
         content: [{
@@ -565,88 +601,88 @@ export async function handleToolCall(
     switch (name) {
       // Browser tools
       case "playwright_navigate":
-        return await navigationTool.execute(args, context);
+        return await tools.navigationTool.execute(args, context);
         
       case "playwright_screenshot":
-        return await screenshotTool.execute(args, context);
+        return await tools.screenshotTool.execute(args, context);
         
       case "playwright_resize":
-        return await resizeTool.execute(args, context);
+        return await tools.resizeTool.execute(args, context);
 
       case "playwright_close":
-        return await closeBrowserTool.execute(args, context);
+        return await tools.closeBrowserTool.execute(args, context);
         
       case "playwright_console_logs":
-        return await consoleLogsTool.execute(args, context);
+        return await tools.consoleLogsTool.execute(args, context);
         
       case "playwright_click":
-        return await clickTool.execute(args, context);
+        return await tools.clickTool.execute(args, context);
         
       case "playwright_iframe_click":
-        return await iframeClickTool.execute(args, context);
+        return await tools.iframeClickTool.execute(args, context);
 
       case "playwright_iframe_fill":
-        return await iframeFillTool.execute(args, context);
+        return await tools.iframeFillTool.execute(args, context);
         
       case "playwright_fill":
-        return await fillTool.execute(args, context);
+        return await tools.fillTool.execute(args, context);
         
       case "playwright_select":
-        return await selectTool.execute(args, context);
+        return await tools.selectTool.execute(args, context);
         
       case "playwright_hover":
-        return await hoverTool.execute(args, context);
+        return await tools.hoverTool.execute(args, context);
 
       case "playwright_upload_file":
-        return await uploadFileTool.execute(args, context);
+        return await tools.uploadFileTool.execute(args, context);
         
       case "playwright_evaluate":
-        return await evaluateTool.execute(args, context);
+        return await tools.evaluateTool.execute(args, context);
 
       case "playwright_expect_response":
-        return await expectResponseTool.execute(args, context);
+        return await tools.expectResponseTool.execute(args, context);
 
       case "playwright_assert_response":
-        return await assertResponseTool.execute(args, context);
+        return await tools.assertResponseTool.execute(args, context);
 
       case "playwright_custom_user_agent":
-        return await customUserAgentTool.execute(args, context);
+        return await tools.customUserAgentTool.execute(args, context);
         
       case "playwright_get_visible_text":
-        return await visibleTextTool.execute(args, context);
+        return await tools.visibleTextTool.execute(args, context);
       
       case "playwright_get_visible_html":
-        return await visibleHtmlTool.execute(args, context);
+        return await tools.visibleHtmlTool.execute(args, context);
         
       // API tools
       case "playwright_get":
-        return await getRequestTool.execute(args, context);
+        return await tools.getRequestTool.execute(args, context);
         
       case "playwright_post":
-        return await postRequestTool.execute(args, context);
+        return await tools.postRequestTool.execute(args, context);
         
       case "playwright_put":
-        return await putRequestTool.execute(args, context);
+        return await tools.putRequestTool.execute(args, context);
         
       case "playwright_patch":
-        return await patchRequestTool.execute(args, context);
+        return await tools.patchRequestTool.execute(args, context);
         
       case "playwright_delete":
-        return await deleteRequestTool.execute(args, context);
+        return await tools.deleteRequestTool.execute(args, context);
       
       // New tools
       case "playwright_go_back":
-        return await goBackTool.execute(args, context);
+        return await tools.goBackTool.execute(args, context);
       case "playwright_go_forward":
-        return await goForwardTool.execute(args, context);
+        return await tools.goForwardTool.execute(args, context);
       case "playwright_drag":
-        return await dragTool.execute(args, context);
+        return await tools.dragTool.execute(args, context);
       case "playwright_press_key":
-        return await pressKeyTool.execute(args, context);
+        return await tools.pressKeyTool.execute(args, context);
       case "playwright_save_as_pdf":
-        return await saveAsPdfTool.execute(args, context);
+        return await tools.saveAsPdfTool.execute(args, context);
       case "playwright_click_and_switch_tab":
-        return await clickAndSwitchTabTool.execute(args, context);
+        return await tools.clickAndSwitchTabTool.execute(args, context);
       
       default:
         return {
@@ -662,14 +698,14 @@ export async function handleToolCall(
     if (BROWSER_TOOLS.includes(name)) {
       const errorMessage = (error as Error).message;
       if (
-        errorMessage.includes("Target page, context or browser has been closed") || 
+        errorMessage.includes("Target page, context or state.browser has been closed") || 
         errorMessage.includes("Browser has been disconnected") ||
         errorMessage.includes("Target closed") ||
         errorMessage.includes("Protocol error") ||
         errorMessage.includes("Connection closed")
       ) {
         // Reset browser state if it's a connection issue
-        resetBrowserState();
+        resetState(state);
         return {
           content: [{
             type: "text",
@@ -717,15 +753,17 @@ async function handleCodegenResult(resultPromise: Promise<any>): Promise<CallToo
 /**
  * Get console logs
  */
-export function getConsoleLogs(): string[] {
-  return consoleLogsTool?.getConsoleLogs() ?? [];
+export function getConsoleLogs(server?: any): string[] {
+  const state = server === undefined ? currentState() : stateForServer(server);
+  return state.tools?.consoleLogsTool.getConsoleLogs() ?? [];
 }
 
 /**
  * Get screenshots
  */
-export function getScreenshots(): Map<string, string> {
-  return screenshotTool?.getScreenshots() ?? new Map();
+export function getScreenshots(server?: any): Map<string, string> {
+  const state = server === undefined ? currentState() : stateForServer(server);
+  return state.tools?.screenshotTool.getScreenshots() ?? new Map();
 }
 
 export { registerConsoleMessage };
