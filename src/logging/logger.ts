@@ -1,6 +1,7 @@
 import { LoggerConfig, LogEntry, RequestLogContext, ErrorLogContext } from './types';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 
 /**
  * Structured Logger Class
@@ -32,6 +33,26 @@ export class Logger {
   }
 
   /**
+   * Path for a log file in the current user's home directory. Never falls
+   * back to a shared directory such as /tmp; returns undefined when no home
+   * directory can be determined.
+   */
+  static privateLogPath(fileName: string): string | undefined {
+    let home = process.env.HOME;
+    if (!home) {
+      try {
+        home = os.homedir();
+      } catch {
+        home = undefined;
+      }
+    }
+    if (!home || !path.isAbsolute(home) || path.resolve(home) === path.resolve(os.tmpdir())) {
+      return undefined;
+    }
+    return path.join(home, fileName);
+  }
+
+  /**
    * Create default logger configuration
    * @returns Default configuration
    */
@@ -53,7 +74,7 @@ export class Logger {
     if (this.config.outputs.includes('file') && this.config.filePath) {
       const logDir = path.dirname(this.config.filePath);
       if (!fs.existsSync(logDir)) {
-        fs.mkdirSync(logDir, { recursive: true });
+        fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
       }
     }
   }
@@ -230,12 +251,37 @@ export class Logger {
         this.rotateLogFile();
       }
 
-      // Append to log file
-      fs.appendFileSync(this.config.filePath, message + '\n', 'utf8');
+      this.appendPrivate(this.config.filePath, message + '\n');
     } catch (error) {
       // Fallback to console if file writing fails
       console.error('Failed to write to log file:', error);
       console.log(message);
+    }
+  }
+
+  /**
+   * Append to a log file readable only by the current user. Permissions are
+   * enforced on the opened descriptor, so a pre-existing file or a symlink
+   * placed at the path cannot redirect or expose the write.
+   */
+  private appendPrivate(filePath: string, data: string): void {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(filePath, flags, 0o600);
+    try {
+      const stats = fs.fstatSync(fd);
+      if (!stats.isFile()) {
+        throw new Error(`Refusing to write log to non-regular file: ${filePath}`);
+      }
+      if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
+        throw new Error(`Refusing to write log to file owned by another user: ${filePath}`);
+      }
+      if ((stats.mode & 0o077) !== 0) {
+        fs.fchmodSync(fd, 0o600);
+      }
+      fs.writeSync(fd, data, null, 'utf8');
+    } finally {
+      fs.closeSync(fd);
     }
   }
 

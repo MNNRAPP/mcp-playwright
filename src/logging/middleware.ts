@@ -2,6 +2,65 @@ import { Logger } from './logger';
 import { RequestLogContext } from './types';
 import { randomUUID } from 'crypto';
 
+const REDACTED = '[REDACTED]';
+
+// Argument names whose whole value may be user-entered data (form input,
+// HTTP bodies and headers, page scripts) and is never written to logs.
+const REDACTED_KEYS = new Set([
+  'value',
+  'text',
+  'body',
+  'data',
+  'headers',
+  'script',
+]);
+
+// Any key containing one of these fragments (case-insensitive, ignoring
+// '-' and '_') is treated as a credential.
+const SENSITIVE_KEY_FRAGMENTS = [
+  'token',
+  'auth',
+  'pass',
+  'pwd',
+  'secret',
+  'key',
+  'cookie',
+  'session',
+  'credential',
+  'signature',
+];
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[-_]/g, '');
+  if (REDACTED_KEYS.has(normalized)) return true;
+  return SENSITIVE_KEY_FRAGMENTS.some(fragment => normalized.includes(fragment));
+}
+
+/**
+ * Return a copy of a value with every sensitive field replaced, at any depth.
+ */
+export function redactSensitive(input: any, seen: WeakSet<object> = new WeakSet()): any {
+  if (input === null || typeof input !== 'object') {
+    return input;
+  }
+  if (seen.has(input)) {
+    return '[Circular]';
+  }
+  seen.add(input);
+
+  if (Array.isArray(input)) {
+    return input.map(item => redactSensitive(item, seen));
+  }
+
+  const output: Record<string, any> = {};
+  for (const [key, val] of Object.entries(input)) {
+    output[key] = isSensitiveKey(key) && val !== undefined && val !== null
+      ? REDACTED
+      : redactSensitive(val, seen);
+  }
+  return output;
+}
+
 /**
  * Request/Response Logging Middleware
  * Provides comprehensive logging for all MCP requests and responses
@@ -170,22 +229,7 @@ export class RequestLoggingMiddleware {
    */
   private sanitizeRequestBody(request: any): any {
     if (!request) return request;
-
-    // Create a deep copy to avoid modifying original
-    const sanitized = JSON.parse(JSON.stringify(request));
-
-    // Remove or mask sensitive fields
-    if (sanitized.params) {
-      // Remove potential passwords, tokens, etc.
-      const sensitiveFields = ['password', 'token', 'secret', 'key', 'auth'];
-      sensitiveFields.forEach(field => {
-        if (sanitized.params[field]) {
-          sanitized.params[field] = '[REDACTED]';
-        }
-      });
-    }
-
-    return sanitized;
+    return redactSensitive(request);
   }
 
   /**
@@ -196,47 +240,7 @@ export class RequestLoggingMiddleware {
    */
   private sanitizeToolArgs(toolName: string, args: any): any {
     if (!args) return args;
-
-    // Create a deep copy
-    const sanitized = JSON.parse(JSON.stringify(args));
-
-    // Tool-specific sanitization
-    switch (toolName) {
-      case 'playwright_fill':
-        // Don't log potentially sensitive form data
-        if (sanitized.text && typeof sanitized.text === 'string' && sanitized.text.length > 100) {
-          sanitized.text = `[TRUNCATED:${sanitized.text.length}chars]`;
-        }
-        break;
-      
-      case 'playwright_evaluate':
-        // Truncate long JavaScript code
-        if (sanitized.script && sanitized.script.length > 500) {
-          sanitized.script = `[TRUNCATED:${sanitized.script.length}chars]`;
-        }
-        break;
-
-      case 'playwright_post':
-      case 'playwright_put':
-      case 'playwright_patch':
-        // Sanitize request bodies
-        if (sanitized.body) {
-          if (typeof sanitized.body === 'string' && sanitized.body.length > 1000) {
-            sanitized.body = `[TRUNCATED:${sanitized.body.length}chars]`;
-          } else if (typeof sanitized.body === 'object') {
-            // Remove sensitive fields from request bodies
-            const sensitiveFields = ['password', 'token', 'secret', 'key', 'auth'];
-            sensitiveFields.forEach(field => {
-              if (sanitized.body[field]) {
-                sanitized.body[field] = '[REDACTED]';
-              }
-            });
-          }
-        }
-        break;
-    }
-
-    return sanitized;
+    return redactSensitive(args);
   }
 
   /**

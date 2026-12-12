@@ -19,11 +19,12 @@ export async function startHttpServer(port: number) {
   process.stdout.write('\n🚀 Starting Playwright MCP Server (HTTP Mode)...\n');
   
   // Initialize logger for HTTP mode (file only - cleaner console output)
+  const logFilePath = Logger.privateLogPath('playwright-mcp-server-http.log');
   const logger = Logger.getInstance({
     level: 'info',
     format: 'json',
-    outputs: ['file'], // File only - we have nice formatted console output below
-    filePath: `${process.env.HOME || '/tmp'}/playwright-mcp-server-http.log`,
+    outputs: logFilePath ? ['file'] : [], // File only - we have nice formatted console output below
+    filePath: logFilePath,
     maxFileSize: 10485760,
     maxFiles: 5
   });
