@@ -1,6 +1,26 @@
 import * as path from 'path';
 import { CodegenAction, CodegenOptions, CodegenResult, CodegenSession, PlaywrightTestCase } from './types.js';
 
+const SAFE_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+// Recorded values come from tool callers and must only ever appear in the generated spec as string data.
+function jsString(value: unknown): string {
+  return "'" + String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029') + "'";
+}
+
+function safeIdentifier(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !SAFE_IDENTIFIER.test(value)) {
+    throw new Error(`${field} must be a valid JavaScript identifier (letters, digits, _ or $, not starting with a digit)`);
+  }
+  return value;
+}
+
 export class PlaywrightGenerator {
   private static readonly DEFAULT_OPTIONS: Required<CodegenOptions> = {
     outputPath: 'tests',
@@ -11,16 +31,16 @@ export class PlaywrightGenerator {
   private options: Required<CodegenOptions>;
 
   constructor(options: CodegenOptions = {}) {
-    this.validateOptions(options);
+    PlaywrightGenerator.validateOptions(options);
     this.options = { ...PlaywrightGenerator.DEFAULT_OPTIONS, ...options };
   }
 
-  private validateOptions(options: CodegenOptions): void {
+  static validateOptions(options: CodegenOptions): void {
     if (options.outputPath && typeof options.outputPath !== 'string') {
       throw new Error('outputPath must be a string');
     }
-    if (options.testNamePrefix && typeof options.testNamePrefix !== 'string') {
-      throw new Error('testNamePrefix must be a string');
+    if (options.testNamePrefix !== undefined) {
+      safeIdentifier(options.testNamePrefix, 'testNamePrefix');
     }
     if (options.includeComments !== undefined && typeof options.includeComments !== 'boolean') {
       throw new Error('includeComments must be a boolean');
@@ -90,49 +110,51 @@ export class PlaywrightGenerator {
 
   private generateNavigateStep(parameters: Record<string, unknown>): string {
     const { url, waitUntil } = parameters;
-    const options = waitUntil ? `, { waitUntil: '${waitUntil}' }` : '';
+    const options = waitUntil ? `, { waitUntil: ${jsString(waitUntil)} }` : '';
     return `
     // Navigate to URL
-    await page.goto('${url}'${options});`;
+    await page.goto(${jsString(url)}${options});`;
   }
 
   private generateFillStep(parameters: Record<string, unknown>): string {
     const { selector, value } = parameters;
     return `
     // Fill input field
-    await page.fill('${selector}', '${value}');`;
+    await page.fill(${jsString(selector)}, ${jsString(value)});`;
   }
 
   private generateClickStep(parameters: Record<string, unknown>): string {
     const { selector } = parameters;
     return `
     // Click element
-    await page.click('${selector}');`;
+    await page.click(${jsString(selector)});`;
   }
 
   private generateScreenshotStep(parameters: Record<string, unknown>): string {
     const { name, fullPage = false, path } = parameters;
     const options = [];
     if (fullPage) options.push('fullPage: true');
-    if (path) options.push(`path: '${path}'`);
+    if (path) options.push(`path: ${jsString(path)}`);
     
     const optionsStr = options.length > 0 ? `, { ${options.join(', ')} }` : '';
     return `
     // Take screenshot
-    await page.screenshot({ path: '${name}.png'${optionsStr} });`;
+    await page.screenshot({ path: ${jsString(`${name}.png`)}${optionsStr} });`;
   }
 
   private generateExpectResponseStep(parameters: Record<string, unknown>): string {
-    const { url, id } = parameters;
+    const { url } = parameters;
+    const id = safeIdentifier(parameters.id, 'Response id');
     return `
     // Wait for response
-    const ${id}Response = page.waitForResponse('${url}');`;
+    const ${id}Response = page.waitForResponse(${jsString(url)});`;
   }
 
   private generateAssertResponseStep(parameters: Record<string, unknown>): string {
-    const { id, value } = parameters;
+    const { value } = parameters;
+    const id = safeIdentifier(parameters.id, 'Response id');
     const assertion = value 
-      ? `\n    const responseText = await ${id}Response.text();\n    expect(responseText).toContain('${value}');`
+      ? `\n    const responseText = await ${id}Response.text();\n    expect(responseText).toContain(${jsString(value)});`
       : `\n    expect(${id}Response.ok()).toBeTruthy();`;
     return `
     // Assert response${assertion}`;
@@ -142,21 +164,21 @@ export class PlaywrightGenerator {
     const { selector } = parameters;
     return `
     // Hover over element
-    await page.hover('${selector}');`;
+    await page.hover(${jsString(selector)});`;
   }
 
   private generateSelectStep(parameters: Record<string, unknown>): string {
     const { selector, value } = parameters;
     return `
     // Select option
-    await page.selectOption('${selector}', '${value}');`;
+    await page.selectOption(${jsString(selector)}, ${jsString(value)});`;
   }
 
   private generateCustomUserAgentStep(parameters: Record<string, unknown>): string {
     const { userAgent } = parameters;
     return `
     // Set custom user agent
-    await context.setUserAgent('${userAgent}');`;
+    await context.setUserAgent(${jsString(userAgent)});`;
   }
 
   private generateTestCode(testCase: PlaywrightTestCase): string {
@@ -167,7 +189,7 @@ export class PlaywrightGenerator {
     return `
 ${imports}
 
-test('${testCase.name}', async ({ page, context }) => {
+test(${jsString(testCase.name)}, async ({ page, context }) => {
   ${testCase.steps.join('\n')}
 });`;
   }
