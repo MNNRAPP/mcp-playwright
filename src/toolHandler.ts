@@ -124,11 +124,11 @@ async function registerConsoleMessage(page) {
       if (text.startsWith("[Playwright]")) {
         const payload = text.replace("[Playwright]", "");
         if (consoleLogsTool) {
-          consoleLogsTool.registerConsoleMessage("exception", payload);
+          consoleLogsTool.registerConsoleMessage("exception", payload, page);
         }
       } else {
         if (consoleLogsTool) {
-          consoleLogsTool.registerConsoleMessage(type, text);
+          consoleLogsTool.registerConsoleMessage(type, text, page);
         }
       }
     }
@@ -139,22 +139,25 @@ async function registerConsoleMessage(page) {
     if (consoleLogsTool) {
       const message = error.message;
       const stack = error.stack || "";
-      consoleLogsTool.registerConsoleMessage("exception", `${message}\n${stack}`);
+      consoleLogsTool.registerConsoleMessage("exception", `${message}\n${stack}`, page);
     }
   });
 
-  // Unhandled rejection in promise
-  await page.addInitScript(() => {
-    window.addEventListener("unhandledrejection", (event) => {
-      const reason = event.reason;
-      const message = typeof reason === "object" && reason !== null
-          ? reason.message || JSON.stringify(reason)
-          : String(reason);
+  // Unhandled rejection in promise. Passed as source text so build or
+  // coverage transforms cannot inject Node-only references into browser code.
+  await page.addInitScript({
+    content: `
+      window.addEventListener("unhandledrejection", (event) => {
+        const reason = event.reason;
+        const message = typeof reason === "object" && reason !== null
+            ? reason.message || JSON.stringify(reason)
+            : String(reason);
 
-      const stack = reason?.stack || "";
-      // Use console.error get "Unhandled Rejection In Promise"
-      console.error(`[Playwright][Unhandled Rejection In Promise] ${message}\n${stack}`);
-    });
+        const stack = reason?.stack || "";
+        // Use console.error get "Unhandled Rejection In Promise"
+        console.error(\`[Playwright][Unhandled Rejection In Promise] \${message}\\n\${stack}\`);
+      });
+    `,
   });
 }
 
