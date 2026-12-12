@@ -43,6 +43,7 @@ export const startCodegenSession: Tool = {
     try {
       // Merge provided options with defaults
       const mergedOptions = { ...DEFAULT_OPTIONS, ...options };
+      PlaywrightGenerator.validateOptions(mergedOptions);
       
       // Ensure output path is absolute and normalized
       const workspaceRoot = getWorkspaceRoot();
