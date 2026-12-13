@@ -1,5 +1,6 @@
 import type { Browser, Page } from 'playwright';
-import { chromium, firefox, webkit, request } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
+import { createApiClient } from './tools/api/client.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { BROWSER_TOOLS, API_TOOLS } from './tools.js';
 import type { ToolContext } from './tools/common/types.js';
@@ -399,10 +400,8 @@ export async function ensureBrowser(browserSettings?: BrowserSettings) {
 /**
  * Creates a new API request context
  */
-async function ensureApiContext(url: string) {
-  return await request.newContext({
-    baseURL: url,
-  });
+async function ensureApiContext() {
+  return createApiClient();
 }
 
 /**
@@ -549,7 +548,7 @@ export async function handleToolCall(
     // Set up API context if needed
     if (API_TOOLS.includes(name)) {
       try {
-        context.apiContext = await ensureApiContext(args.url);
+        context.apiContext = await ensureApiContext();
       } catch (error) {
         return {
           content: [{

@@ -1,4 +1,4 @@
-import type { APIRequestContext } from 'playwright';
+import type { ApiClient } from './client.js';
 import { ToolHandler, ToolContext, ToolResponse, createErrorResponse } from '../common/types.js';
 
 /**
@@ -22,7 +22,7 @@ export abstract class ApiToolBase implements ToolHandler {
    * @param context The tool context containing apiContext
    * @returns The apiContext or null if not available
    */
-  protected ensureApiContext(context: ToolContext): APIRequestContext | null {
+  protected ensureApiContext(context: ToolContext): ApiClient | null {
     if (!context.apiContext) {
       return null;
     }
@@ -49,7 +49,7 @@ export abstract class ApiToolBase implements ToolHandler {
    */
   protected async safeExecute(
     context: ToolContext,
-    operation: (apiContext: APIRequestContext) => Promise<ToolResponse>
+    operation: (apiContext: ApiClient) => Promise<ToolResponse>
   ): Promise<ToolResponse> {
     const apiError = this.validateApiContextAvailable(context);
     if (apiError) return apiError;

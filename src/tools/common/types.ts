@@ -1,11 +1,12 @@
 import type { CallToolResult, TextContent, ImageContent } from '@modelcontextprotocol/sdk/types.js';
-import type { Page, Browser, APIRequestContext } from 'playwright';
+import type { Page, Browser } from 'playwright';
+import type { ApiClient } from '../api/client.js';
 
 // Context for tool execution
 export interface ToolContext {
   page?: Page;
   browser?: Browser;
-  apiContext?: APIRequestContext;
+  apiContext?: ApiClient;
   server?: any;
 }
 
