@@ -127,10 +127,45 @@ describe('VisibleTextTool', () => {
       expect(result.content[0].text).toContain('Evaluation failed');
     }
   });
+
+  test('should pass the default limit to the page and clamp large maxLength values', async () => {
+    await visibleTextTool.execute({}, mockContext);
+    expect(mockEvaluate.mock.calls[0][1]).toBe(20000);
+
+    await visibleTextTool.execute({ maxLength: Number.MAX_SAFE_INTEGER }, mockContext);
+    expect(mockEvaluate.mock.calls[1][1]).toBe(1_000_000);
+
+    await visibleTextTool.execute({ maxLength: '5' }, mockContext);
+    expect(mockEvaluate.mock.calls[2][1]).toBe(20000);
+  });
+
+  test('should truncate text longer than maxLength', async () => {
+    mockEvaluate.mockImplementationOnce(() => Promise.resolve('abcdef'));
+    const result = await visibleTextTool.execute({ maxLength: 5 }, mockContext);
+    expect(result.isError).toBe(false);
+    if (result.content[0].type === 'text') {
+      expect(result.content[0].text).toBe('Visible text content:\nabcde\n[Output truncated due to size limits]');
+    }
+  });
+
+  test('should reject a page result larger than the requested limit', async () => {
+    mockEvaluate.mockImplementationOnce(() => Promise.resolve('x'.repeat(100)));
+    const result = await visibleTextTool.execute({ maxLength: 10 }, mockContext);
+    expect(result.isError).toBe(true);
+  });
 });
 
 describe('VisibleHtmlTool', () => {
   let visibleHtmlTool: VisibleHtmlTool;
+  const defaultParams = {
+    element: null,
+    limit: 20000,
+    removeScripts: true,
+    removeComments: undefined,
+    removeStyles: undefined,
+    removeMeta: undefined,
+    minify: undefined
+  };
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -138,15 +173,17 @@ describe('VisibleHtmlTool', () => {
     // Reset mocks
     mockIsConnected.mockReturnValue(true);
     mockIsClosed.mockReturnValue(false);
-    mockContent.mockImplementation(() => Promise.resolve('<html><body>Sample HTML content</body></html>'));
+    mockEvaluate.mockImplementation(() => Promise.resolve('<html><body>Sample HTML content</body></html>'));
   });
 
-  test('should retrieve HTML content', async () => {
+  test('should retrieve HTML content without loading the whole page into the server', async () => {
     const args = { removeScripts: false };
 
     const result = await visibleHtmlTool.execute(args, mockContext);
 
-    expect(mockContent).toHaveBeenCalled();
+    expect(mockContent).not.toHaveBeenCalled();
+    expect(mockEvaluate).toHaveBeenCalledTimes(1);
+    expect(mockEvaluate.mock.calls[0][1]).toEqual({ ...defaultParams, removeScripts: undefined });
     expect(result.isError).toBe(false);
     expect(result.content[0].type).toBe('text');
     if (result.content[0].type === 'text') {
@@ -165,10 +202,10 @@ describe('VisibleHtmlTool', () => {
       cleanHtml: true
     };
 
-    // Mock the page.evaluate to capture the filter arguments
     mockEvaluate.mockImplementationOnce((callback, params) => {
       expect(params).toEqual({
-        html: '<html><body>Sample HTML content</body></html>',
+        element: null,
+        limit: 20000,
         removeScripts: true,
         removeComments: true,
         removeStyles: true,
@@ -180,7 +217,6 @@ describe('VisibleHtmlTool', () => {
 
     const result = await visibleHtmlTool.execute(args, mockContext);
 
-    expect(mockContent).toHaveBeenCalled();
     expect(mockEvaluate).toHaveBeenCalled();
     expect(result.isError).toBe(false);
     expect(result.content[0].type).toBe('text');
@@ -196,20 +232,8 @@ describe('VisibleHtmlTool', () => {
       minify: true
     };
 
-    // Mock content to return HTML
-    mockContent.mockImplementationOnce(() =>
-      Promise.resolve('<html><body>Sample HTML content</body></html>')
-    );
-
     mockEvaluate.mockImplementationOnce((callback, params: any) => {
-      expect(params).toEqual({
-        html: '<html><body>Sample HTML content</body></html>',
-        removeScripts: true,
-        removeComments: undefined,
-        removeStyles: undefined,
-        removeMeta: undefined,
-        minify: true
-      });
+      expect(params).toEqual({ ...defaultParams, minify: true });
       return Promise.resolve('<html><body>Filtered content</body></html>');
     });
 
@@ -227,16 +251,15 @@ describe('VisibleHtmlTool', () => {
       removeScripts: true
     };
 
-    // Mock element selection
     const mockElement = {
       outerHTML: '<div id="main-content">Selected content</div>'
     } as unknown as ElementHandle<Element>;
     mock$.mockResolvedValueOnce(mockElement);
 
-    // Mock evaluate for filtering
-    mockEvaluate.mockImplementation((_: any, params: any) => 
-      Promise.resolve('<div>Processed selected content</div>')
-    );
+    mockEvaluate.mockImplementationOnce((_: any, params: any) => {
+      expect(params).toEqual({ ...defaultParams, element: mockElement });
+      return Promise.resolve('<div>Processed selected content</div>');
+    });
 
     const result = await visibleHtmlTool.execute(args, mockContext);
     expect(mock$).toHaveBeenCalledWith('#main-content');
@@ -247,18 +270,19 @@ describe('VisibleHtmlTool', () => {
     }
   });
 
+  test('should report a missing selector', async () => {
+    mock$.mockResolvedValueOnce(null);
+    const result = await visibleHtmlTool.execute({ selector: '#missing' }, mockContext);
+    expect(mockEvaluate).not.toHaveBeenCalled();
+    expect(result.isError).toBe(true);
+  });
+
   test('should handle empty HTML content', async () => {
     const args = {
       removeScripts: true
     };
 
-    // Mock content to return empty HTML
-    mockContent.mockImplementationOnce(() => Promise.resolve(''));
-
-    mockEvaluate.mockImplementationOnce((callback, params: any) => {
-      expect(params.html).toBe('');
-      return Promise.resolve('');
-    });
+    mockEvaluate.mockImplementationOnce(() => Promise.resolve(''));
 
     const result = await visibleHtmlTool.execute(args, mockContext);
     expect(result.isError).toBe(false);
@@ -275,18 +299,34 @@ describe('VisibleHtmlTool', () => {
 
     mockEvaluate.mockImplementationOnce((callback, params) => {
       expect(params).toEqual({
-        html: '<html><body>Sample HTML content</body></html>',
-        removeScripts: true,
+        ...defaultParams,
         removeComments: true,
         removeStyles: true,
-        removeMeta: true,
-        minify: undefined
+        removeMeta: true
       });
       return Promise.resolve('<html><body>Processed HTML content</body></html>');
     });
 
     const result = await visibleHtmlTool.execute(args, mockContext);
     expect(result.isError).toBe(false);
+  });
+
+  test('should clamp maxLength to the ceiling and truncate long output', async () => {
+    await visibleHtmlTool.execute({ maxLength: Number.MAX_SAFE_INTEGER }, mockContext);
+    expect((mockEvaluate.mock.calls[0][1] as any).limit).toBe(1_000_000);
+
+    mockEvaluate.mockImplementationOnce(() => Promise.resolve('<p>ab'));
+    const result = await visibleHtmlTool.execute({ maxLength: 4 }, mockContext);
+    expect(result.isError).toBe(false);
+    if (result.content[0].type === 'text') {
+      expect(result.content[0].text).toBe('HTML content:\n<p>a\n<!-- Output truncated due to size limits -->');
+    }
+  });
+
+  test('should reject a page result larger than the requested limit', async () => {
+    mockEvaluate.mockImplementationOnce(() => Promise.resolve('x'.repeat(100)));
+    const result = await visibleHtmlTool.execute({ maxLength: 10 }, mockContext);
+    expect(result.isError).toBe(true);
   });
 
   test('should handle missing page', async () => {
@@ -300,7 +340,7 @@ describe('VisibleHtmlTool', () => {
 
     const result = await visibleHtmlTool.execute(args, contextWithoutPage);
 
-    expect(mockContent).not.toHaveBeenCalled();
+    expect(mockEvaluate).not.toHaveBeenCalled();
     expect(result.isError).toBe(true);
     expect(result.content[0].type).toBe('text');
     if (result.content[0].type === 'text') {
@@ -316,7 +356,7 @@ describe('VisibleHtmlTool', () => {
     
     const result = await visibleHtmlTool.execute(args, mockContext);
     
-    expect(mockContent).not.toHaveBeenCalled();
+    expect(mockEvaluate).not.toHaveBeenCalled();
     expect(result.isError).toBe(true);
     expect(result.content[0].type).toBe('text');
     if (result.content[0].type === 'text') {
@@ -332,7 +372,7 @@ describe('VisibleHtmlTool', () => {
     
     const result = await visibleHtmlTool.execute(args, mockContext);
     
-    expect(mockContent).not.toHaveBeenCalled();
+    expect(mockEvaluate).not.toHaveBeenCalled();
     expect(result.isError).toBe(true);
     expect(result.content[0].type).toBe('text');
     if (result.content[0].type === 'text') {
@@ -343,12 +383,11 @@ describe('VisibleHtmlTool', () => {
   test('should handle content retrieval errors', async () => {
     const args = {};
 
-    // Mock content error
-    mockContent.mockImplementationOnce(() => Promise.reject(new Error('Content retrieval failed')));
+    mockEvaluate.mockImplementationOnce(() => Promise.reject(new Error('Content retrieval failed')));
 
     const result = await visibleHtmlTool.execute(args, mockContext);
 
-    expect(mockContent).toHaveBeenCalled();
+    expect(mockEvaluate).toHaveBeenCalled();
     expect(result.isError).toBe(true);
     expect(result.content[0].type).toBe('text');
     if (result.content[0].type === 'text') {
