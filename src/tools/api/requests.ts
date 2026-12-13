@@ -1,5 +1,8 @@
 import { ApiToolBase } from './base.js';
 import { ToolContext, ToolResponse, createSuccessResponse, createErrorResponse } from '../common/types.js';
+import type { ApiResponse } from './client.js';
+
+const RESPONSE_EXCERPT_CHARS = 1000;
 
 /**
  * Base arguments for all API requests
@@ -81,6 +84,17 @@ function validateHeaders(headers?: Record<string, string>): string | null {
   return null;
 }
 
+async function formatResponseExcerpt(response: ApiResponse): Promise<string> {
+  let responseText: string;
+  try {
+    responseText = await response.text();
+  } catch (error) {
+    return "Unable to get response text";
+  }
+  const more = responseText.length > RESPONSE_EXCERPT_CHARS || response.truncated?.() === true;
+  return `${responseText.substring(0, RESPONSE_EXCERPT_CHARS)}${more ? '...' : ''}`;
+}
+
 /**
  * Tool for making GET requests
  */
@@ -100,17 +114,12 @@ export class GetRequestTool extends ApiToolBase {
         headers: buildHeaders(args.token, args.headers)
       });
       
-      let responseText;
-      try {
-        responseText = await response.text();
-      } catch (error) {
-        responseText = "Unable to get response text";
-      }
+      const responseText = await formatResponseExcerpt(response);
       
       return createSuccessResponse([
         `GET request to ${args.url}`,
         `Status: ${response.status()} ${response.statusText()}`,
-        `Response: ${responseText.substring(0, 1000)}${responseText.length > 1000 ? '...' : ''}`
+        `Response: ${responseText}`
       ]);
     });
   }
@@ -146,17 +155,12 @@ export class PostRequestTool extends ApiToolBase {
         headers: buildHeaders(args.token, args.headers, true)
       });
       
-      let responseText;
-      try {
-        responseText = await response.text();
-      } catch (error) {
-        responseText = "Unable to get response text";
-      }
+      const responseText = await formatResponseExcerpt(response);
       
       return createSuccessResponse([
         `POST request to ${args.url}`,
         `Status: ${response.status()} ${response.statusText()}`,
-        `Response: ${responseText.substring(0, 1000)}${responseText.length > 1000 ? '...' : ''}`
+        `Response: ${responseText}`
       ]);
     });
   }
@@ -192,17 +196,12 @@ export class PutRequestTool extends ApiToolBase {
         headers: buildHeaders(args.token, args.headers, true)
       });
       
-      let responseText;
-      try {
-        responseText = await response.text();
-      } catch (error) {
-        responseText = "Unable to get response text";
-      }
+      const responseText = await formatResponseExcerpt(response);
       
       return createSuccessResponse([
         `PUT request to ${args.url}`,
         `Status: ${response.status()} ${response.statusText()}`,
-        `Response: ${responseText.substring(0, 1000)}${responseText.length > 1000 ? '...' : ''}`
+        `Response: ${responseText}`
       ]);
     });
   }
@@ -238,17 +237,12 @@ export class PatchRequestTool extends ApiToolBase {
         headers: buildHeaders(args.token, args.headers, true)
       });
       
-      let responseText;
-      try {
-        responseText = await response.text();
-      } catch (error) {
-        responseText = "Unable to get response text";
-      }
+      const responseText = await formatResponseExcerpt(response);
       
       return createSuccessResponse([
         `PATCH request to ${args.url}`,
         `Status: ${response.status()} ${response.statusText()}`,
-        `Response: ${responseText.substring(0, 1000)}${responseText.length > 1000 ? '...' : ''}`
+        `Response: ${responseText}`
       ]);
     });
   }
@@ -273,17 +267,12 @@ export class DeleteRequestTool extends ApiToolBase {
         headers: buildHeaders(args.token, args.headers)
       });
       
-      let responseText;
-      try {
-        responseText = await response.text();
-      } catch (error) {
-        responseText = "Unable to get response text";
-      }
+      const responseText = await formatResponseExcerpt(response);
       
       return createSuccessResponse([
         `DELETE request to ${args.url}`,
         `Status: ${response.status()} ${response.statusText()}`,
-        `Response: ${responseText.substring(0, 1000)}${responseText.length > 1000 ? '...' : ''}`
+        `Response: ${responseText}`
       ]);
     });
   }
