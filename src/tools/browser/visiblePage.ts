@@ -2,6 +2,21 @@ import { resetBrowserState } from "../../toolHandler.js";
 import { ToolContext, ToolResponse, createErrorResponse, createSuccessResponse } from "../common/types.js";
 import { BrowserToolBase } from "./base.js";
 
+export const DEFAULT_MAX_LENGTH = 20000;
+export const MAX_LENGTH_CEILING = 1_000_000;
+
+/**
+ * Normalizes a caller-supplied maxLength to an integer in [1, MAX_LENGTH_CEILING].
+ * The browser never sends back more than this many characters (plus one, to
+ * detect truncation), so page size does not determine server memory use.
+ */
+export function resolveMaxLength(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_MAX_LENGTH;
+  const n = Math.floor(value);
+  if (n < 1) return 1;
+  return n > MAX_LENGTH_CEILING ? MAX_LENGTH_CEILING : n;
+}
+
 /**
  * Tool for getting the visible text content of the current page
  */
@@ -27,7 +42,11 @@ export class VisibleTextTool extends BrowserToolBase {
     }
     return this.safeExecute(context, async (page) => {
       try {
-        const visibleText = await page!.evaluate(() => {
+        const maxLength = resolveMaxLength(args.maxLength);
+        const visibleText = await page!.evaluate((limit: number) => {
+          // Collect at most limit + 2 untrimmed characters: the final trim drops
+          // only the trailing newline, leaving limit + 1 when more text exists.
+          const stopAt = limit + 2;
           const walker = document.createTreeWalker(
             document.body,
             NodeFilter.SHOW_TEXT,
@@ -42,21 +61,24 @@ export class VisibleTextTool extends BrowserToolBase {
           );
           let text = "";
           let node;
-          while ((node = walker.nextNode())) {
+          while (text.length < stopAt && (node = walker.nextNode())) {
             const trimmedText = node.textContent?.trim();
             if (trimmedText) {
-              text += trimmedText + "\n";
+              text += String(trimmedText).slice(0, stopAt - text.length) + "\n";
             }
           }
-          return text.trim();
-        });
-        // Truncate logic
-        const maxLength = typeof args.maxLength === 'number' ? args.maxLength : 20000;
+          const result = String(text.trim()).slice(0, limit + 1);
+          // Page scripts can replace String.prototype methods; the length of a
+          // primitive string cannot be faked.
+          if (typeof result !== "string" || result.length > limit + 1) return null;
+          return result;
+        }, maxLength);
+        if (typeof visibleText !== 'string' || visibleText.length > maxLength + 1) {
+          return createErrorResponse('Failed to get visible text content: page returned an unexpected result');
+        }
         let output = visibleText;
-        let truncated = false;
         if (output.length > maxLength) {
           output = output.slice(0, maxLength) + '\n[Output truncated due to size limits]';
-          truncated = true;
         }
         return createSuccessResponse(`Visible text content:\n${output}`);
       } catch (error) {
@@ -94,20 +116,14 @@ export class VisibleHtmlTool extends BrowserToolBase {
         const { selector, removeComments, removeStyles, removeMeta, minify, cleanHtml } = args;
         // Default removeScripts to true unless explicitly set to false
         const removeScripts = args.removeScripts === false ? false : true;
+        const maxLength = resolveMaxLength(args.maxLength);
 
-        // Get the HTML content
-        let htmlContent: string;
-
+        let element = null;
         if (selector) {
-          // If a selector is provided, get only the HTML for that element
-          const element = await page.$(selector);
+          element = await page.$(selector);
           if (!element) {
             return createErrorResponse(`Element with selector "${selector}" not found`);
           }
-          htmlContent = await page.evaluate((el) => el.outerHTML, element);
-        } else {
-          // Otherwise get the full page HTML
-          htmlContent = await page.content();
         }
 
         // Determine if we need to apply filters
@@ -116,10 +132,19 @@ export class VisibleHtmlTool extends BrowserToolBase {
         const shouldRemoveStyles = removeStyles || cleanHtml;
         const shouldRemoveMeta = removeMeta || cleanHtml;
 
-        // Apply filters in the browser context
-        if (shouldRemoveScripts || shouldRemoveComments || shouldRemoveStyles || shouldRemoveMeta || minify) {
-          htmlContent = await page.evaluate(
-            ({ html, removeScripts, removeComments, removeStyles, removeMeta, minify }) => {
+        // Serialize, filter and cut the HTML inside the browser so that only
+        // the capped excerpt is sent to this process.
+        const htmlContent = await page.evaluate(
+          ({ element, limit, removeScripts, removeComments, removeStyles, removeMeta, minify }) => {
+            let html: string;
+            if (element) {
+              html = (element as Element).outerHTML;
+            } else {
+              html = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
+              if (document.documentElement) html += document.documentElement.outerHTML;
+            }
+
+            if (removeScripts || removeComments || removeStyles || removeMeta || minify) {
               // Create a DOM parser to work with the HTML
               const parser = new DOMParser();
               const doc = parser.parseFromString(html, 'text/html');
@@ -144,44 +169,50 @@ export class VisibleHtmlTool extends BrowserToolBase {
 
               // Remove HTML comments if requested
               if (removeComments) {
-                const removeComments = (node) => {
+                const removeCommentNodes = (node: Node) => {
                   const childNodes = node.childNodes;
                   for (let i = childNodes.length - 1; i >= 0; i--) {
                     const child = childNodes[i];
                     if (child.nodeType === 8) { // 8 is for comment nodes
                       node.removeChild(child);
                     } else if (child.nodeType === 1) { // 1 is for element nodes
-                      removeComments(child);
+                      removeCommentNodes(child);
                     }
                   }
                 };
-                removeComments(doc.documentElement);
+                removeCommentNodes(doc.documentElement);
               }
 
               // Get the processed HTML
-              let result = doc.documentElement.outerHTML;
+              html = doc.documentElement.outerHTML;
 
               // Minify if requested
               if (minify) {
                 // Simple minification: remove extra whitespace
-                result = result.replace(/>\s+</g, '><').trim();
+                html = html.replace(/>\s+</g, '><').trim();
               }
-
-              return result;
-            },
-            {
-              html: htmlContent,
-              removeScripts: shouldRemoveScripts,
-              removeComments: shouldRemoveComments,
-              removeStyles: shouldRemoveStyles,
-              removeMeta: shouldRemoveMeta,
-              minify
             }
-          );
-        }
 
-        // Truncate logic
-        const maxLength = typeof args.maxLength === 'number' ? args.maxLength : 20000;
+            const result = String(html).slice(0, limit + 1);
+            // Page scripts can replace String.prototype methods; the length of a
+            // primitive string cannot be faked.
+            if (typeof result !== 'string' || result.length > limit + 1) return null;
+            return result;
+          },
+          {
+            element,
+            limit: maxLength,
+            removeScripts: shouldRemoveScripts,
+            removeComments: shouldRemoveComments,
+            removeStyles: shouldRemoveStyles,
+            removeMeta: shouldRemoveMeta,
+            minify
+          }
+        );
+
+        if (typeof htmlContent !== 'string' || htmlContent.length > maxLength + 1) {
+          return createErrorResponse('Failed to get visible HTML content: page returned an unexpected result');
+        }
         let output = htmlContent;
         if (output.length > maxLength) {
           output = output.slice(0, maxLength) + '\n<!-- Output truncated due to size limits -->';
